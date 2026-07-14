@@ -12,14 +12,6 @@ actually holds.
 **Venue:** BabyLM Challenge 2026 Workshop @ EMNLP, Budapest (submission deadline: 20 July 2026, AoE)
 **Model (public, HuggingFace Hub):** [AbdulRahmanIqbal/babylm-baseline-10ep](https://huggingface.co/AbdulRahmanIqbal/babylm-baseline-10ep) — `main` branch is the final checkpoint; branches `chck_1M`…`chck_100M` are the 19 official word-count-milestone checkpoints (used for AoA and fast-eval-across-checkpoints)
 **Leaderboard entry:** `optimization-ablation-baseline` (BabyLM 2026 Strict-Small track)
-**Companion study:** [Paper 1 / slm-optimization-matrix](https://github.com/AbdulRahmanIqbal/slm-optimization-matrix) — the same 15-experiment matrix on TinyStories, ACM format
-
-### Two paper files, submit the short one
-
-| File | Role |
-|---|---|
-| `paper2_babylm.tex` | Canonical/detailed version — full explanations, kept untrimmed |
-| `paper2_babylm_short.tex` | **The actual submitted version** — same findings/numbers/citations, trimmed to exactly 8 pages for the workshop's page limit |
 
 ---
 
@@ -41,8 +33,8 @@ Entity Tracking 18.54%±0.25, GlobalPIQA (non-parallel/parallel)
 **GLUE fine-tuning (n=5 seeds):** average accuracy 62.57% across
 BoolQ/MultiRC/RTE/WSC/MRPC/QQP/MNLI.
 
-Three headline findings (full detail + statistics in the paper):
-1. **Baseline (no optimizations) wins outright at 10 epochs**, statistically tied only with FP16+Flash (Welch's t-test, $p$-values and Cohen's $d$ for every configuration in the paper's Appendix).
+Three headline findings:
+1. **Baseline (no optimizations) wins outright at 10 epochs**, statistically tied only with FP16+Flash (Welch's t-test, $p$-values and Cohen's $d$ computed for every configuration).
 2. **Curriculum learning's advantage reverses with more training.** It wins by -3.99 PPL at a 6-epoch budget but loses to plain Baseline at 10 epochs — traced to its easy-data phase being a *fixed number of epochs*, not a fixed fraction of the budget.
 3. **INT8 quantization costs 50–90× more than an earlier, buggy measurement suggested**, and configurations using curriculum and/or dynamic batching are consistently more quantization-robust than plain FP32/FP16/Flash configurations.
 
@@ -51,7 +43,7 @@ Three headline findings (full detail + statistics in the paper):
 ## What's in this repo (and what isn't)
 
 This repo has the training/analysis **code** and the **75 seed-run logs**
-(15 configs × 5 seeds) the paper's abstract promises. It does **not**
+(15 configs × 5 seeds) produced by the full ablation run. It does **not**
 include:
 - **Model checkpoints** — the winning model is public on
   [HuggingFace Hub](https://huggingface.co/AbdulRahmanIqbal/babylm-baseline-10ep)
@@ -151,7 +143,7 @@ at your own locally-converted `hf_model/` from step 4. See
 [Known Issues](#known-issues-we-hit-and-fixed) for real bugs (ours and
 upstream) you may hit running this.
 
-### 6. Generate paper figures
+### 6. Generate figures
 ```bash
 python figures/generate_babylm_figures.py
 ```
@@ -193,16 +185,13 @@ figure-generation script).
 ├── efficiency_wallclock_tokspeed.csv, efficiency_gpu_memory.csv
 ├── anova_results.csv, anova_summary.txt
 │
-├── figures/generate_babylm_figures.py             # Figure generation (+ output .pdf's)
-├── paper2_babylm.tex                              # Canonical/detailed paper (ACL/EMNLP format)
-├── paper2_babylm_short.tex                        # Submitted version — 8 pages exactly
-└── acl.sty, acl_latex.tex                         # ACL style files (cloned from acl-org/acl-style-files)
+└── figures/generate_babylm_figures.py             # Figure generation (+ output .pdf's)
 ```
 
 Each experiment folder follows the same layout:
 - `train_*.py` — standalone training script (already patched for seeds + determinism)
 - `quantize_*.py` — post-training INT8 quantization script (only for 3C, 3F, 3H, 4; parametrized via `QUANT_CKPT_OVERRIDE`/`QUANT_OUT_OVERRIDE` env vars so `run_quantize_extra11.py` can reuse them generically)
-- `seed_val/seed_<N>/` — `training_log.txt` (per-eval-checkpoint), `steps_log.txt` (per-step) — the 75 seed-run logs referenced in the paper
+- `seed_val/seed_<N>/` — `training_log.txt` (per-eval-checkpoint), `steps_log.txt` (per-step) — the 75 seed-run logs from the full ablation
 
 ---
 
@@ -260,28 +249,9 @@ If you're reproducing this from scratch, these will save you time:
 
 ---
 
-## Compiling the Paper
-
-Both `.tex` files use the ACL/EMNLP style and an **inline bibliography**
-(`\begin{thebibliography}`) — no BibTeX pass or `.bib` file required.
-
-**Overleaf (recommended, no local LaTeX needed):**
-1. New Project → Import from GitHub → `acl-org/acl-style-files`
-2. Upload/paste in `paper2_babylm_short.tex` (the submitted version) and the `figures/*.pdf` files
-3. Compile — done.
-
-**Local (requires a LaTeX distribution — MiKTeX or TeX Live):**
-```bash
-pdflatex paper2_babylm_short.tex
-pdflatex paper2_babylm_short.tex   # run twice for cross-references
-```
-
----
-
 ## References
 
 - BabyLM 2026 dataset: [BabyLM-community/BabyLM-2026-Strict-Small](https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small)
 - Eval harness: [`babylm-org/babylm-eval`](https://github.com/babylm-org/babylm-eval) (Strict-Small track — not the multilingual-track harness); see that repo's own `README.md` for citations for each benchmark it wraps (BLiMP, COMPS, EWoK, Entity Tracking, GlobalPIQA, GLUE, reading-time correlations, AoA).
-- ACL style files: [acl-org/acl-style-files](https://github.com/acl-org/acl-style-files)
 - BabyLM Challenge: [babylm.github.io](https://babylm.github.io)
 - Companion study (TinyStories, same 15-experiment matrix): [slm-optimization-matrix](https://github.com/AbdulRahmanIqbal/slm-optimization-matrix)
