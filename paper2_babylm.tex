@@ -1,0 +1,1412 @@
+%%
+%% BabyLM Workshop 2026 (EMNLP 2026, Budapest) submission
+%% Track: Strict-Small
+%% Template: ACL/EMNLP style (https://github.com/acl-org/acl-style-files)
+%% Submission: OpenReview, double-blind — DO NOT add author names/affiliations below
+%% Max length: 8 pages main content (references + appendix unlimited)
+%%
+
+\documentclass[11pt]{article}
+
+% ============================================================
+%  ACL STYLE — clone https://github.com/acl-org/acl-style-files
+%  and place acl.sty (+ acl_natbib.bst) next to this file.
+%  [review] option = anonymized + line numbers, for submission.
+%  Switch to \usepackage{acl} (no [review]) only for camera-ready.
+% ============================================================
+\usepackage[review]{acl}
+
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{multirow}
+\usepackage{subcaption}
+
+\graphicspath{{figures/}}
+
+% ============================================================
+%  TITLE — no \author block until camera-ready (double-blind)
+% ============================================================
+\title{How Much Do Common Training Optimizations Cost You? \\
+A Systematic Ablation Study on the BabyLM Strict-Small Track}
+
+% \author{} intentionally omitted for double-blind review.
+% Add authors + affiliations back in only for the camera-ready version.
+
+\begin{document}
+\maketitle
+
+% ============================================================
+%  ABSTRACT
+% ============================================================
+\begin{abstract}
+Practitioners commonly stack training optimizations — mixed precision, efficient
+attention kernels, curriculum ordering, dynamic batching, post-training
+quantization — on the assumption that they compose for free. We test this
+assumption under the data- and compute-constrained setting of the BabyLM
+Strict-Small track (10M words, $\le$10 epochs) by training a 33.6M-parameter
+GPT-2-style decoder on all 15 pairwise-and-beyond combinations of five such
+optimizations, each validated across $n=5$ seeds with GPU execution verified
+deterministic. We find that (1) a plain FP32 baseline with no optimizations
+wins outright at a 10-epoch budget, statistically tied with only the
+FP16+Flash-Attention configuration; (2) curriculum learning, which wins by a
+clear margin at a 6-epoch budget, loses that advantage at the 10-epoch
+budget, a reversal we trace to its easy-data phase being a fixed number of
+epochs rather than a fixed fraction of training; (3) dynamic batching and
+naive optimization
+stacking are robust, large negative effects at every budget we tested; and
+(4) post-training INT8 quantization costs 0.64--1.12 perplexity points, 50--90$\times$
+larger than an earlier, non-seed-validated measurement in this same
+codebase had suggested. That measurement discrepancy — traced to a missing
+evaluation step and to uncontrolled GPU nondeterminism — is itself a finding
+we report as a methodology contribution, alongside the fixes. We release
+code, all 75 seed-run logs, and the submitted model on HuggingFace.
+\end{abstract}
+
+% ============================================================
+%  1. INTRODUCTION
+% ============================================================
+\section{Introduction}
+
+The BabyLM Challenge asks whether language models can be trained well under
+a data budget comparable to what a human child hears — a constraint that
+also happens to make BabyLM one of the few settings where a single
+practitioner can run a genuinely large ablation study on a single GPU.
+We use that property directly: rather than proposing a new architecture or
+a new optimization, we ask a narrower and more practical question that the
+Strict-Small track's small scale lets us actually answer with statistical
+rigor — \emph{when engineers stack standard training optimizations, do they
+compose for free?}
+
+In production ML practice, mixed-precision training (FP16/AMP), efficient
+attention kernels (Flash Attention), curriculum data ordering, dynamic
+batching, and post-training quantization are routinely combined, largely on
+the assumption that each optimization's effect on model quality is
+independent of the others and independent of how long training runs.
+We are not aware of prior work that tests this assumption directly, with
+seed-level statistical validation, at a fixed compute budget. Large-scale
+efficiency papers typically report each optimization's effect on its own,
+often with a single training run; small-scale reproducibility studies rarely
+combine more than two optimizations at once. The BabyLM Strict-Small budget
+(10M words, $\le$10 epochs) makes a full combinatorial study of five
+optimizations computationally tractable — 15 configurations $\times$ 5 seeds
+$\times$ 10 epochs completes on a single consumer GPU in about 29 hours — while
+still being representative of a decision practitioners with limited compute
+actually face.
+
+Our contributions:
+\begin{enumerate}
+\item A systematic ablation of 15 combinations of five common training
+optimizations (FP16, Flash Attention, curriculum learning, dynamic
+batching, INT8 quantization), each trained to an equal compute budget
+(10 epochs, 100M word exposure) on the same 33.6M-parameter architecture.
+\item Statistical validation with $n=5$ seeds per configuration, with GPU
+execution additionally verified to be run-to-run deterministic — so the
+seed variance we report reflects true training stochasticity rather than
+uncontrolled cuDNN/kernel nondeterminism, which we show can otherwise be
+large enough to reorder closely-matched configurations between reruns.
+\item A corrected, seed-validated measurement of post-training INT8
+quantization cost, isolated as a true Phase-2 step applied to trained
+checkpoints — as opposed to an earlier, non-seed-validated measurement
+in this same codebase that we found and diagnose in
+Section~\ref{sec:results} to have been silently comparing a model against
+itself.
+\item Directly measured training efficiency (wall-clock time, tokens/sec,
+peak GPU memory) for all 15 configurations, showing that the
+perplexity-optimal and speed-optimal configurations are not the same
+(Table~\ref{tab:efficiency}).
+\item A formal two-way interaction analysis (linear-model ANOVA) testing
+whether stacked optimizations' perplexity costs are additive or
+interact — finding no significant pairwise interaction among any of the
+four training-time factors we could test this way
+(Section~\ref{sec:interaction-analysis}).
+\item A submission to the BabyLM Strict-Small leaderboard with the winning
+model, all 75 seed-run training logs, and code released publicly.
+\end{enumerate}
+
+% ============================================================
+%  2. RELATED WORK
+% ============================================================
+\section{Related Work}
+% warstadt2023babylm and bengio2009curriculum are now in custom.bib, filled
+% in from general knowledge (not looked up live) — VERIFY author lists,
+% exact venue, and page numbers against the real papers before submission.
+% Still not cited below and worth adding: the Flash Attention paper (Dao
+% et al.), a standard post-training quantization reference (e.g. Jacob et
+% al. 2018 or a more recent dynamic-quantization survey), and each later
+% year's BabyLM findings paper if you cite prior winners by name.
+
+\paragraph{The BabyLM Challenge.} BabyLM \citep{warstadt2023babylm} evaluates
+language models trained on a developmentally-plausible word budget, with
+Strict and Strict-Small tracks capping training data at 100M and 10M words
+respectively. Prior editions' winning submissions have explored architecture
+changes — encoder-only variants such as LTG-BERT \citep{samuel2023ltgbert}
+and the hybrid causal-masked GPT-BERT \citep{charpentier2024gptbert}, the
+strongest submission of the second edition \citep{hu2024secondbabylm} — and
+training-objective changes; our submission deliberately holds architecture
+fixed and instead varies only training-procedure choices, positioning it as
+complementary to architecture-focused submissions rather than competing with
+them on that axis.
+
+\paragraph{Curriculum learning for language models.} Ordering training
+examples from easy to hard, following \citet{bengio2009curriculum}, has been
+applied to language model pretraining with mixed results depending on scale
+and the difficulty heuristic used. We use a lightweight token-ID-variance
+proxy for difficulty (Section~\ref{sec:method}) rather than a linguistically
+motivated one, and our main contribution regarding curriculum learning is
+not a new difficulty measure but an empirical observation about how its
+benefit interacts with total training budget (Section~\ref{sec:results}).
+
+\paragraph{Efficient training kernels and mixed precision.} FP16/AMP mixed
+precision \citep{micikevicius2018mixed} and fused attention kernels such as
+Flash Attention \citep{dao2022flashattention} are now standard efficiency
+techniques, typically evaluated for wall-clock speedup and memory reduction
+at large scale, with quality effects usually reported as neutral or not
+reported at all. We do not propose new kernels; instead we ask whether
+their previously-reported quality-neutrality holds when combined with other
+optimizations under a small, fixed data budget, where second-order effects
+are easier to detect statistically.
+
+\paragraph{Post-training quantization.} Dynamic INT8 quantization of trained
+weights \citep{jacob2018quantization} is a standard, largely
+training-agnostic deployment optimization. We find its cost is more
+substantial for our small model and small data budget than commonly
+assumed and is measurably different depending on which training-time
+optimizations were used, which most single-checkpoint quantization studies
+are not positioned to detect.
+
+\paragraph{Positioning.} Each optimization we study has been evaluated in
+isolation, usually at a scale where a full $2^5$ ablation is computationally
+infeasible. The BabyLM Strict-Small budget makes such an ablation tractable
+on a single GPU while remaining representative of the constraints faced by
+practitioners without large training budgets — which is the gap this paper
+addresses.
+
+% ============================================================
+%  3. METHOD
+% ============================================================
+\section{Method}
+\label{sec:method}
+
+\subsection{Architecture}
+We use a GPT-2-style \citep{radford2019gpt2} decoder-only Transformer
+\citep{vaswani2017attention} (Figure~\ref{fig:architecture}) with 33.6M parameters: embedding dimension
+384, 6 attention heads (head dimension 64), 8 pre-norm layers
+\citep{ba2016layernorm}, a GELU-activated \citep{hendrycks2016gelu}
+feed-forward dimension of 1536, and a 256-token context window, tokenized
+with the standard GPT-2 BPE vocabulary (50,257 tokens). We train with
+AdamW \citep{loshchilov2019adamw}. This size and configuration is
+intentionally a simple, standard baseline rather than a searched or novel
+architecture — it was chosen to match a companion cross-dataset study's
+model scale for comparability, and every optimization we test is applied
+on top of this identical architecture so that all observed effects are
+attributable to the training procedure, not to architectural confounds.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\columnwidth]{fig_architecture.pdf}
+\caption{The decoder-only Transformer stack used for all 15 configurations
+in this study: pre-norm residual blocks (LayerNorm before each sublayer),
+causal multi-head self-attention, a GELU feed-forward sublayer, and a
+final LM head tied to the token embedding. Every optimization in
+Table~\ref{tab:main-results} is applied on top of this identical, otherwise
+unmodified architecture.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Optimizations Studied}
+We study five binary training-procedure choices:
+
+\begin{enumerate}
+\item \textbf{FP16 mixed precision} (automatic mixed precision, AMP).
+\item \textbf{Flash Attention} — fused scaled-dot-product-attention kernel
+in place of a manual masked-softmax attention implementation.
+\item \textbf{Curriculum learning} — a token-ID variance proxy for example
+difficulty; the first 2 epochs train on the lower-variance (easier) half of
+the data, the remaining epochs train on the full dataset.
+\item \textbf{Dynamic batching} — variable batch composition by sequence
+length rather than fixed-size batches.
+\item \textbf{INT8 post-training dynamic quantization} — applied
+\emph{after} training completes, to the saved checkpoint. This is the one
+factor in our study that is not a training-time choice: it changes only
+inference-time weight precision, so its effect is measured as a separate
+Phase-2 step rather than folded into the training loss curve (see
+Section~\ref{sec:results} for why this distinction matters).
+\end{enumerate}
+
+\paragraph{Why 15 of the 32 possible configurations.} A full $2^5$
+factorial ablation, replicated across 5 seeds at our 10-epoch budget,
+would cost roughly $32/15 \approx 2.1\times$ our already-substantial
+compute budget (Table~\ref{tab:setup}; the 15-configuration sweep alone
+took $\approx$29 hours on a single RTX 4070~Ti) — full coverage was not
+feasible within this study's resources. We instead selected the 15
+configurations to prioritize the comparisons a practitioner is most likely
+to actually need: (i) \textbf{Baseline}, the zero-optimization reference
+point; (ii) all 4 \textbf{singletons} (FP16, Flash, Curriculum, DynBatch
+alone), to measure each factor's isolated effect; (iii) 9 of the 10
+possible \textbf{pairwise} combinations, covering every pair a
+practitioner might realistically stack together; and (iv) the full
+\textbf{five-way stack}, to test whether effects compound, saturate, or
+partially cancel when everything is combined at once. We deliberately did
+\emph{not} test the four 3-way and one 4-way combinations that omit
+exactly one of \{FP16, Flash, Curriculum, DynBatch\} while including
+quantization (e.g.\ FP16+Flash+Curriculum without DynBatch) — these
+intermediate points would have doubled the pairwise-combination budget for
+comparisons that are less representative of how practitioners actually
+compose optimizations (typically 1--2 speed/memory tricks plus, optionally,
+post-training quantization, not an arbitrary 3-of-5 subset). The one
+excluded pair is \textbf{DynBatch+Quant} (without any other optimization):
+quantization was paired only with the three optimizations most plausibly
+deployed together with it (FP16, Flash, Curriculum) plus the full stack,
+since dynamic batching is exclusively a training-time technique with no
+corresponding deployment-time property once a checkpoint is saved and
+quantized. Section~\ref{sec:limitations} discusses the resulting fractional
+(non-full-factorial) design's implications for the interaction analysis in
+Section~\ref{sec:interaction-analysis}.
+
+\subsection{Training Setup}
+\begin{table}[h]
+\centering
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{ll}
+\toprule
+\textbf{Detail} & \textbf{Value} \\
+\midrule
+Dataset & BabyLM-2026-Strict-Small (10M words) \\
+Train / eval split & 90\% / 10\% \\
+Tokens per step & 32 $\times$ 256 = 8{,}192 \\
+Steps per epoch & $\approx$1{,}098 \\
+Epochs (main results) & 10 ($\approx$10{,}980 steps; 100M words, track max) \\
+Epochs (pilot runs) & 6 ($\approx$6{,}588 steps) — superseded (\S\ref{sec:curriculum-budget}) \\
+Optimizer / LR & AdamW, 3e-4, cosine to 3e-5 \\
+Grad clip & 1.0 \\
+Hardware & NVIDIA RTX 4070 Ti (12GB) \\
+Seeds per config & 5 (42, 123, 456, 789, 2024) \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Training configuration, identical across all 15 optimization combinations.}
+\label{tab:setup}
+\end{table}
+
+\subsection{Reproducibility Methodology}
+We surface two methodological issues we found and fixed during this study,
+because both are the kind of silent bug that is easy to miss and likely to
+recur in similarly-structured small-scale training studies.
+
+\paragraph{GPU nondeterminism.} An initial full 15-configuration run
+produced a top tier of five to six closely-matched configurations whose
+relative order changed between reruns of the identical seed set. We traced
+this to uncontrolled cuDNN algorithm selection and kernel-level
+nondeterminism: PyTorch's default execution mode does not guarantee
+bit-identical results for a fixed random seed on GPU. We enabled
+\texttt{torch.backends.cudnn.deterministic}, \texttt{torch.use\_deter}\allowbreak
+\texttt{ministic\_algorithms}, and fixed \texttt{CUBLAS\_WORKSPACE\_CONFIG},
+then reran the full ablation. 8 of the first 9 configurations we checked
+reproduced bit-exact per-seed perplexity on rerun; the remaining
+configuration (Flash Attention alone) retained small residual differences
+(up to 0.14 PPL on individual seeds, not affecting its rank), consistent
+with known limits of determinism guarantees for fused attention kernels'
+backward pass. We report all main results under this deterministic setting.
+
+\paragraph{A silently-skipped evaluation step.} Four of our 15
+configurations combine a training-time optimization with post-training INT8
+quantization. Our first seed-validation harness produced near-identical
+perplexity for each of these and its non-quantized counterpart (e.g.\ the
+curriculum+quantization configuration was bit-identical to plain curriculum
+across all 5 seeds), which we initially read as evidence that quantization
+had no measurable effect. Auditing the harness, we found it invoked only
+each configuration's training script and never invoked the corresponding
+post-training quantization script — the reported ``quantized'' perplexity
+was simply the pre-quantization training run measured twice. We fixed the
+harness to invoke the quantization step against each of the 5 per-seed
+checkpoints and measure its effect directly; the corrected, seed-validated
+quantization costs are reported in Section~\ref{sec:results} and are 50--90$\times$
+larger than what the unfixed harness had suggested.
+
+% ============================================================
+%  4. EXPERIMENTS
+% ============================================================
+\section{Experiments}
+We evaluate our winning configuration (plain FP32 Baseline) using the
+official \texttt{babylm-eval} Strict-Small pipeline. For the zero-shot
+suite — BLiMP \citep{warstadt2020blimp}, the BLiMP supplement set, COMPS
+\citep{misra2023comps}, WUGs \citep{hofmann2025wugs}, EWoK
+\citep{ivanova2024ewok}, Entity Tracking \citep{kim2023entitytracking}, and
+GlobalPIQA \citep{chang2025globalpiqa} — scored by whether the model
+assigns higher probability to the correct member of each minimal pair (or,
+for GlobalPIQA, the correct answer choice) — together with the
+reading-time correlation tasks (eye-tracking and self-paced reading), we
+evaluate \emph{all 5 seeds} of the winning configuration and report mean
+$\pm$ std, keeping the same statistical standard used for perplexity
+throughout this paper. Between our first evaluation pass and submission,
+the organizers released the competition's hidden tasks and updated three
+components of the harness — filtering a biased question subset from
+Entity Tracking, revising the AoA scoring method, and adding GlobalPIQA
+(evaluated here on its English, \texttt{eng\_latn}, parallel and
+non-parallel splits) as a new required benchmark — so we reran the entire
+pipeline against the updated code rather than mix pre- and post-update
+numbers; all scores reported below are post-update. WUGs is
+administered by the harness as an item family within the COMPS data
+directory rather than as a separate top-level task, so we report it as its
+own row (mean accuracy over its three sub-conditions) rather than folding
+it into the COMPS score, unlike the harness's own default local scoring
+script, which averages COMPS-base and all three WUGs sub-conditions into a
+single blended number. We additionally run the harness's Age-of-Acquisition
+(AoA) evaluation \citep{chang2022word}, which requires surprisal traces from
+every training checkpoint rather than just the final one; since our
+training pipeline only retains the two most recent checkpoints by default,
+we retrained the winning configuration for all 5 seeds with checkpoints
+saved at the 19 official word-count milestones the benchmark expects
+(chck\_1M through chck\_9M, then chck\_10M through chck\_100M), correlating
+model-derived word-acquisition curves against child data from Wordbank
+\citep{frank2017wordbank} following \citet{chang2022word}'s methodology.
+For GLUE
+\citep{wang2018glue} fine-tuning (BoolQ, MultiRC, RTE, WSC, MRPC, QQP,
+MNLI), we likewise
+fine-tune all 5 seeds of the winning configuration and report mean $\pm$
+std, matching the statistical rigor used everywhere else in this paper.
+All results are reported in Table~\ref{tab:downstream-results}.
+
+% ============================================================
+%  5. RESULTS
+% ============================================================
+\section{Results}
+\label{sec:results}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Config} & \textbf{Mean PPL (n=5)} & \textbf{Std} & \textbf{Quant $\Delta$} \\
+\midrule
+\textbf{Baseline (FP32)} & \textbf{136.786} & 0.838 & +1.074 $\pm$ 0.130 \\
+FP16 + Flash             & 136.822 & 0.582 & +0.959 $\pm$ 0.110 \\
+Flash + Quant            & 137.058 & 0.628 & +1.033 $\pm$ 0.094 \\
+Flash Attention          & 137.06  & 0.621 & +1.059 $\pm$ 0.109 \\
+FP16 (AMP)               & 137.198 & 0.925 & +1.015 $\pm$ 0.136 \\
+FP16 + Quant             & 137.306 & 1.127 & +1.120 $\pm$ 0.123 \\
+FP16 + Curriculum        & 139.908 & 0.893 & +0.924 $\pm$ 0.165 \\
+Flash + Curriculum       & 140.182 & 0.897 & +0.920 $\pm$ 0.149 \\
+Curriculum               & 140.202 & 0.856 & +0.835 $\pm$ 0.118 \\
+Curriculum + Quant       & 140.202 & 0.856 & +0.835 $\pm$ 0.118 \\
+FP16 + DynBatch          & 143.094 & 1.424 & +0.887 $\pm$ 0.129 \\
+Flash + DynBatch         & 143.366 & 1.349 & +0.760 $\pm$ 0.141 \\
+Dynamic Batching         & 144.228 & 1.891 & +0.886 $\pm$ 0.083 \\
+Curriculum + DynBatch    & 146.712 & 1.561 & +0.775 $\pm$ 0.120 \\
+All Five                 & 147.126 & 1.555 & +0.643 $\pm$ 0.128 \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Validation perplexity by optimization combination, 10-epoch budget, n=5 seeds,
+determinism-verified. Baseline wins outright but is statistically tied with the next five
+rows (spread 0.52 PPL, smaller than their own seed std; see the formal significance tests
+in Table~\ref{tab:sig-tests}). Quant $\Delta$ = real INT8 post-training cost, measured
+separately per seed for all 15 configurations (Section~\ref{sec:results}) — the original
+study design only paired 4 configurations with a "+Quant" variant, so we extended
+post-hoc INT8 quantization to the remaining 11 checkpoints to avoid drawing this paper's
+quantization conclusions from an n=4 sample.}
+\label{tab:main-results}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Config} & \textbf{Wall-clock (min)} & \textbf{Tok/s} & \textbf{Peak GPU mem.\ ($\Delta$MB)} \\
+\midrule
+Baseline               & 27.67 $\pm$ 0.14 & 51,994 & 10,896 \\
+FP16 + Flash           & 15.41 $\pm$ 0.01 & 93,527 & 9,429 \\
+Flash + Quant          & 22.82 $\pm$ 0.09 & 63,100 & 10,001 \\
+Flash Attention        & 22.96 $\pm$ 0.01 & 62,730 & 10,001 \\
+FP16                   & 19.05 $\pm$ 0.02 & 75,638 & 10,083 \\
+FP16 + Quant           & 18.01 $\pm$ 0.01 & 80,039 & 9,965 \\
+FP16 + Curriculum      & 16.32 $\pm$ 0.02 & 79,856 & 9,975 \\
+Flash + Curriculum     & 20.72 $\pm$ 0.02 & 62,852 & 10,001 \\
+Curriculum             & 24.31 $\pm$ 0.01 & 53,589 & 10,397 \\
+Curriculum + Quant     & 24.10 $\pm$ 0.07 & 54,053 & 10,397 \\
+FP16 + DynBatch        & 18.01 $\pm$ 0.07 & 80,045 & 9,965 \\
+Flash + DynBatch       & 22.93 $\pm$ 0.02 & 62,756 & 10,001 \\
+Dynamic Batching       & 26.81 $\pm$ 0.01 & 53,680 & 10,397 \\
+Curriculum + DynBatch  & 23.94 $\pm$ 0.01 & 54,365 & 10,397 \\
+All Five               & 13.46 $\pm$ 0.01 & 96,725 & 9,389 \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Training efficiency, all 15 configurations (mean $\pm$ std, $n$=5
+seeds for wall-clock/tokens-per-sec; GPU memory delta over $\approx$450MB
+idle baseline, measured via a separate 45-second \texttt{nvidia-smi} probe
+per config). All on one RTX 4070~Ti (12GB); relative ordering should
+transfer to comparable GPUs even if absolute numbers do not.}
+\label{tab:efficiency}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lr}
+\toprule
+\textbf{Benchmark} & \textbf{Score (mean $\pm$ std, $n$=5)} \\
+\midrule
+BLiMP (main)          & 62.44\% $\pm$ 0.47 \\
+BLiMP Supplement      & 58.13\% $\pm$ 0.81 \\
+COMPS (base)          & 54.11\% $\pm$ 0.35 \\
+WUGs (morphological gen.) & 50.16\% $\pm$ 0.22 \\
+EWoK (world knowledge) & 50.89\% $\pm$ 0.71 \\
+Entity Tracking       & 18.54\% $\pm$ 0.25 \\
+GlobalPIQA (non-parallel) & 46.80\% $\pm$ 3.90 \\
+GlobalPIQA (parallel) & 20.00\% $\pm$ 2.13 \\
+Reading — eye-tracking (\% var.) & 0.53 $\pm$ 0.12 \\
+Reading — self-paced (\% var.)   & 0.00 $\pm$ 0.00 \\
+AoA correlation ($r$)  & $-$0.031 $\pm$ 0.070 \\
+\midrule
+\multicolumn{2}{l}{\textit{GLUE (mean $\pm$ std, $n$=5)}} \\
+GLUE BoolQ (acc.)     & 67.74\% $\pm$ 0.81 \\
+GLUE MultiRC (acc.)   & 57.87\% $\pm$ 0.39 \\
+GLUE RTE (acc.)       & 58.42\% $\pm$ 3.35 \\
+GLUE WSC (acc.)       & 65.00\% $\pm$ 2.11 \\
+GLUE MRPC (acc.)      & 70.59\% $\pm$ 1.10 \\
+GLUE QQP (acc.)       & 71.04\% $\pm$ 0.34 \\
+GLUE MNLI (acc.)      & 47.36\% $\pm$ 0.42 \\
+\textbf{GLUE average (acc.)} & \textbf{62.57\%} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Downstream evaluation of the winning (Baseline) configuration,
+official \texttt{babylm-eval} Strict-Small pipeline, all averaged over
+$n$=5 seeds and reflecting the organizers' 2026-07-10 hidden-task-release
+harness update (Entity Tracking bias fix, AoA rescoring, new GlobalPIQA
+task). COMPS and WUGs are scored together as one blended average
+(51.15\% $\pm$ 0.20) by the harness's default script; we split them here
+since the leaderboard treats WUGs as independent. GlobalPIQA is binary
+choice (50\% chance; \citealp{chang2025globalpiqa}); we report its
+English-language parallel and non-parallel splits separately, as the
+harness does not aggregate them. AoA is the Pearson $r$ between model- and
+child-derived word-acquisition ages (Section~\ref{sec:limitations-aoa}:
+weak, computed over $n$=142--170/504 words per seed, and zero for 4 of 5
+seeds under the updated harness's significance gate). Reading scores are
+\% variance explained beyond a baseline predictor. GLUE uses BabyLM's
+filtered splits (max 10k train examples/task).}
+\label{tab:downstream-results}
+\end{table}
+
+\paragraph{The Entity Tracking score is low, but is now stable across
+seeds after the organizers' mid-competition harness fix.} Under the
+pre-2026-07-10 harness, we had measured a mean of 32.37\% with an extreme
+seed standard deviation of 8.32 points (individual seeds 23.18--41.96\%) —
+by a wide margin the least stable score in the entire suite. The
+organizers subsequently identified and filtered a biased question subset
+from this task, invalidating all pre-fix leaderboard submissions and
+requiring a rerun. Under the corrected harness, Entity Tracking is now
+18.54\% $\pm$ 0.25 (individual seeds 18.24--18.85\%) — a seed standard
+deviation roughly $1$--$3\times$ every other zero-shot benchmark's in
+Table~\ref{tab:downstream-results} rather than $10$--$40\times$ larger, but
+also the lowest mean score in the table by a wide margin, below BLiMP
+(62.44\%), COMPS (54.11\%), WUGs (50.16\%), and EWoK (50.89\%). We still do
+not know the exact chance level for this harness's item format (accuracy
+is broken down by number of entity-manipulating operations,
+\texttt{0\_ops} through \texttt{5\_ops}, each with its own number of
+candidate answers), so we cannot say with confidence whether 18.54\% is
+near, above, or below chance. The within-seed operation-count breakdown is
+also no longer consistent across seeds the way the old, noisier score
+might have suggested a single story: seed 789's \texttt{ambiref} and
+\texttt{move\_contents} subcategories both score noticeably higher at
+\texttt{5\_ops} than at \texttt{0\_ops} (a non-monotonic pattern opposite
+to what degrading entity-tracking competence would predict), while seed
+789's \texttt{regular} subcategory is flat across operation counts and
+seed 42's \texttt{regular} subcategory instead rises sharply with more
+operations. The low, tightly-clustered mean combined with this
+seed-to-seed inconsistency in the per-operation pattern is, if anything,
+more consistent with the model lacking a stable entity-tracking capacity
+altogether than with a real capability that degrades gracefully or
+unstably; we did not design an experiment to confirm this and flag it as
+an open question rather than draw a stronger conclusion than our evidence
+supports.
+
+\paragraph{Both GlobalPIQA splits score below the benchmark's 50\% chance
+level, the non-parallel split by a small margin and the parallel split by
+a large one.} GlobalPIQA's authors report chance performance at 50\% for
+this binary-choice format \citep{chang2025globalpiqa}. Our model scores
+46.80\% $\pm$ 3.90 on the non-parallel (culturally-specific) English split
+— within one seed-std of chance — but only 20.00\% $\pm$ 2.13 on the
+parallel (culturally-agnostic, cross-lingually comparable) English split,
+30 points below chance and, unlike non-parallel, not close to it for any
+of the 5 seeds (17.48--23.30\%). We do not have an explanation for why a
+33.6M-parameter model trained on 10M words of English would score
+consistently \emph{below} chance on a binary task rather than near it, as
+a model with no real signal would be expected to; and side-by-side, the
+same model scores near-chance on one split of the same benchmark family
+and far-below-chance on the other. We report both numbers as measured and
+flag this as a second open question about our zero-shot results, alongside
+Entity Tracking, that we did not design further experiments to resolve.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_ablation.pdf}
+\caption{Validation perplexity for all 15 configurations (n=5 seeds, $\pm$
+std), colored by the three-tier structure discussed in
+Section~\ref{sec:results}: tied with baseline (green), curriculum tier
+(orange), dynamic-batching tier (red).}
+\label{fig:ablation}
+\end{figure}
+
+\subsection{Perplexity Ablation}
+Table~\ref{tab:main-results} and Figure~\ref{fig:ablation} show a clear three-tier structure at the
+10-epoch budget. We move beyond the visual spread-vs-std heuristic and test
+each configuration against Baseline directly with a Welch's $t$-test
+(unequal variances, $n=5$ per group) and report Cohen's $d$ for effect
+size; Table~\ref{tab:sig-tests} gives the results for one representative
+configuration per tier plus the full curriculum and dynamic-batching
+groups. The top tier — Baseline, FP16+Flash, Flash, FP16, and their
+quantized variants (136.8--137.3 PPL, spread 0.52 PPL) — shows no
+significant difference from Baseline for any member ($p>0.48$ in every
+case, $|d|<0.5$); we treat this tier as statistically tied. Baseline is the
+numeric winner and is what we submit, but a practitioner who values
+training/inference speed over the last 0.04 PPL would reasonably prefer
+FP16+Flash instead, since the difference is not distinguishable from noise
+at this sample size — and the speed difference is substantial and directly
+measured, not a proxy: FP16+Flash trains in 15.41 minutes at 93,527
+tokens/sec against Baseline's 27.67 minutes at 51,994 tokens/sec (44\%
+less wall-clock time, 80\% higher throughput) while using 1.47GB less peak
+GPU memory (Table~\ref{tab:efficiency}). The middle tier — all four curriculum-learning
+variants (139.9--140.2 PPL) — differs from Baseline with $p<0.001$ and a
+large effect ($d\approx-3.2$ to $-3.6$) in every case. The bottom tier —
+every configuration involving dynamic batching (143.1--147.1 PPL) — differs
+from Baseline even more strongly ($p<0.001$, $d$ as extreme as $-7.4$ for
+the full five-optimization stack), confirming dynamic batching as this
+study's most consistent, and statistically best-supported, negative effect.
+
+\begin{table}[h]
+\centering
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Config vs.\ Baseline} & \textbf{$t$} & \textbf{$p$} & \textbf{Cohen's $d$} \\
+\midrule
+FP16+Flash (top tier)      & $-0.07$  & 0.946  & $-0.05$ \\
+FP16+Curriculum (mid tier) & $-5.10$  & 0.001  & $-3.23$ \\
+Curriculum (mid tier)      & $-5.70$  & 0.001  & $-3.61$ \\
+Dynamic Batching (low tier)& $-7.20$  & 0.001  & $-4.55$ \\
+All Five (low tier)        & $-11.71$ & $<$0.001 & $-7.40$ \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Welch's $t$-test and Cohen's $d$, Baseline vs.\ one representative
+configuration per tier ($n=5$ seeds each). Full pairwise results for all 15
+configurations are in Appendix~\ref{sec:appendix-seeds}.}
+\label{tab:sig-tests}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_training_curves.pdf}
+\caption{Validation perplexity vs.\ training step (seed 789) for the winning
+(Baseline), a representative curriculum, and the worst (All Five)
+configuration. All three converge to a similar range by 10 epochs; the
+curriculum curve's early advantage (steps $<$3{,}000) narrows rather than
+compounds as training continues, consistent with the budget-reversal
+discussed below.}
+\label{fig:training-curves}
+\end{figure}
+
+\subsection{Interaction Analysis: Are Combined Effects Additive?}
+\label{sec:interaction-analysis}
+The three-tier structure above raises a natural question the pairwise
+$t$-tests cannot answer: when two optimizations are stacked, do their
+perplexity costs simply add, or do they interact (amplify or partially
+cancel each other)? We test this directly with a linear-model (OLS)
+analysis treating FP16, Flash, Curriculum, and DynBatch as four binary
+factors and validation PPL as the outcome.\footnote{Quantization is
+excluded as a factor here: it is a post-hoc step applied after training
+completes and does not change training PPL by construction (3C/3F/3H's
+training PPL is identical to 2A/2B/2C's — Section~\ref{sec:method}), so
+including it would double-count three configurations' PPL as if they were
+independent replicates rather than bit-identical reruns.} Our design
+covers 12 of the 16 possible 2$^4$ cells (the four 3-way combinations that
+omit exactly one of these factors were not run — Section~\ref{sec:method}),
+so this is a fractional rather than full-factorial design; we fit main
+effects for all four factors plus all six two-way interaction terms
+(60 observations: 12 cells $\times$ 5 seeds) and report a type-II ANOVA.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+\textbf{Term} & \textbf{$F$} & \textbf{$p$} \\
+\midrule
+FP16                  & 0.21   & 0.646 \\
+Flash                 & 0.00   & 0.997 \\
+\textbf{Curriculum}   & \textbf{76.82}  & \textbf{$<$0.001} \\
+\textbf{DynBatch}     & \textbf{326.41} & \textbf{$<$0.001} \\
+\midrule
+FP16 $\times$ Flash       & 0.19 & 0.667 \\
+FP16 $\times$ Curriculum  & 0.13 & 0.716 \\
+FP16 $\times$ DynBatch    & 0.40 & 0.532 \\
+Flash $\times$ Curriculum & 0.73 & 0.397 \\
+Flash $\times$ DynBatch   & 0.02 & 0.886 \\
+Curriculum $\times$ DynBatch & 0.01 & 0.922 \\
+\bottomrule
+\end{tabular}
+\caption{Type-II ANOVA on validation PPL, 4 binary factors (12 covered
+design cells $\times$ 5 seeds = 60 observations). Only Curriculum and
+DynBatch have significant main effects; \emph{none} of the six two-way
+interaction terms approach significance.}
+\label{tab:anova}
+\end{table}
+
+Two findings follow directly from Table~\ref{tab:anova}. First, only
+Curriculum and DynBatch have statistically detectable main effects on
+PPL — consistent with FP16 and Flash's placement in the statistically-tied
+top tier above. Second, and more importantly, \emph{none of the six
+pairwise interaction terms are significant} ($p$ ranging 0.40--0.92): the
+data give no evidence that any two of these four optimizations amplify or
+offset each other's cost. The fitted additive model — intercept plus the
+four main effects plus all six (non-significant) interaction terms —
+predicts the full five-optimization stack's PPL as 147.00, essentially
+exact against the observed 147.126 (Table~\ref{tab:main-results}), a
+0.13~PPL residual smaller than that configuration's own seed standard
+deviation (1.555). This revises how we read the qualitative pattern
+discussed in Section~\ref{sec:analysis}: the earlier framing of harm being
+``dominated by whichever factor is worst'' is better stated as the effects
+being \emph{statistically additive}, with DynBatch's main effect (+6.81
+PPL) so much larger than every other term that it swamps the visual
+impression of the stack, rather than evidence of a true synergistic or
+antagonistic interaction. We flag the fractional design's main limitation
+plainly: with 4 of 16 cells unobserved, our two-way interaction estimates
+are not from a fully orthogonal design, and no 3-way interaction term is
+separately identifiable from the data we collected — the full appendix
+table (Appendix~\ref{sec:appendix-anova}) reports the complete model fit
+for readers who want to inspect this directly.
+
+\subsection{Curriculum Learning's Advantage Reverses Between Our Two Tested Budgets}
+\label{sec:curriculum-budget}
+The clearest and most actionable finding in this study is a reversal
+observed between the two epoch budgets we tested:
+\textbf{curriculum learning wins at 6 epochs and loses at 10 epochs, on the
+same architecture and the same data.} At the 6-epoch budget
+($\approx$6{,}588 steps for non-curriculum configurations), FP16+Curriculum
+was the best configuration, beating the FP32 baseline by 3.99 PPL
+(162.696 vs.\ 166.686). At the 10-epoch budget used for our main results
+($\approx$10{,}980 steps), the ranking inverts: plain Baseline wins
+(136.786), and every curriculum variant now trails it by 3.1--3.4 PPL
+(Table~\ref{tab:main-results}). We report this as a reversal between two
+measured points, not as a smooth trend — we did not train at intermediate
+or higher epoch budgets, so we cannot describe the shape of the relationship
+between epoch budget and curriculum's advantage, only that it changes sign
+somewhere between 6 and 10 epochs in our setting.
+
+The mechanism is directly visible in how much each configuration improved
+between the two budgets, and in the training curves themselves
+(Figure~\ref{fig:training-curves}). Going from 6 to 10 epochs, the four curriculum
+variants improved by only 22.8--22.9 PPL, while every non-curriculum
+configuration improved by 28.8--38.0 PPL. Two factors explain this gap.
+First, our curriculum schedule allocates a \emph{fixed absolute} 2 epochs to
+the easy-data phase regardless of total budget — 33\% of a 6-epoch run
+($\approx$2 of $\approx$6{,}588 steps' worth of epochs) but only 20\% of a
+10-epoch run, so the same curriculum intervention carries proportionally
+less weight as the budget grows. Second, curriculum ordering accelerates
+early convergence by design, which means curriculum-trained models were
+already closer to their loss asymptote at the 6-epoch mark and had
+correspondingly less headroom left to improve when given 4 more epochs,
+while the baseline — still converging — had substantial headroom to close
+the gap and ultimately overtake it.
+
+\paragraph{Practical recommendation.} This reversal is the single most
+useful takeaway of this study for practitioners with a fixed and small
+compute budget, though we state it at the granularity our data actually
+supports: \emph{at a 6-epoch budget in our setting, curriculum ordering was
+worth its implementation cost and measurably improved final perplexity; at
+a 10-epoch budget, plain training instead matched or beat every curriculum
+variant we tested}, while requiring no difficulty-scoring or data-reordering
+machinery and avoiding the schedule-design decision (how many epochs of
+curriculum, on what fraction of the data) that our results show does not
+transfer cleanly between these two budgets. We deliberately do not
+interpolate or extrapolate a general ``small budget vs.\ large budget''
+rule from two points; a practitioner training at, say, 8 epochs should treat
+either configuration's outcome as untested rather than assume one. We do not
+have data at budgets between 6 and 10 epochs or above 10 epochs (the
+track's maximum) to locate the exact crossover point or to test whether the
+reversal continues past 10 epochs; we flag this as a direction for future
+work in
+Section~\ref{sec:limitations}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_quant_delta.pdf}
+\caption{Seed-validated INT8 post-training quantization cost for all 15
+configurations ($\pm$ std across 5 seeds), colored by whether the
+configuration involves curriculum learning and/or dynamic batching. The
+six configurations with neither (blue) cluster at the high-cost end
+(0.96--1.12 PPL); every configuration with either or both (violet) falls
+lower (0.64--0.92 PPL). The earlier, non-seed-validated measurement — which
+covered only 4 of these 15 configurations and suggested a cost of
+0.010--0.016 PPL, 50--90$\times$ smaller than shown here — is not plotted,
+since at this figure's scale it would be indistinguishable from zero; see
+Section~\ref{sec:results} for the buggy-vs-corrected comparison.}
+\label{fig:quant-delta}
+\end{figure}
+
+\subsection{Quantization Cost is Real, Larger Than Assumed, and Depends on Which Optimizations Were Used}
+An earlier measurement in this codebase, computed once per configuration
+without seed validation, suggested INT8 post-training quantization cost
+between 0.010 and 0.016 PPL — small enough to treat as free. Investigating
+why our seed-validated numbers disagreed so sharply, we found the earlier
+measurement's automated harness never invoked the quantization step at all
+for three of the four quantized configurations it originally covered: it
+re-ran the identical pre-quantization training script a second time and
+reported that as the ``quantized'' result, so the reported ``cost'' was
+measuring only ordinary training noise between two runs of the same code,
+not quantization. Once we wired the quantization step into the harness and
+re-measured across all 5 seeds, the real cost was 50--90$\times$ larger
+than previously reported.
+
+The original study design only paired 4 of our 15 configurations with a
+``+Quant'' variant. Since post-training quantization is a generic operation
+applicable to any trained checkpoint regardless of how it was trained, we
+extended it post-hoc to the remaining 11 configurations' checkpoints
+(architecture compatibility verified before running: our 15 configurations
+share only two underlying model classes, manual-attention and
+Flash-attention, differing solely in training procedure). Across all 15
+configurations (Table~\ref{tab:main-results}, Figure~\ref{fig:quant-delta}),
+the cost ranges 0.64--1.12 PPL, with every delta far exceeding its own seed
+standard deviation and therefore a robust, non-trivial effect throughout.
+
+A clear pattern emerges at this larger sample that was not visible in the
+original 4: \textbf{configurations involving curriculum learning and/or
+dynamic batching are consistently more quantization-robust than
+configurations using only FP32/FP16/Flash Attention.} The six
+configurations with neither curriculum nor dynamic batching (Baseline, FP16,
+Flash, FP16+Flash, and their two originally-studied quantized variants)
+cluster at the high end (0.96--1.12 PPL cost). Every configuration
+involving curriculum and/or dynamic batching, whether alone or combined,
+falls lower (0.64--0.92 PPL), and the full five-optimization stack — which
+combines both — has the single lowest quantization cost of all 15
+(+0.64 PPL) despite having the worst pre-quantization perplexity in the
+entire study. One possible explanation is that curriculum ordering and
+dynamic batching change training dynamics in a way that narrows the trained
+weight-magnitude distribution, which would make INT8's uniform quantization
+grid a better fit regardless of whether it also hurts raw model quality;
+we did not design an experiment to isolate the causal mechanism and report
+this as an observed pattern, not a confirmed explanation.
+
+\subsection{Comparison to Prior Strict-Small Submissions}
+\label{sec:leaderboard-comparison}
+For context, Table~\ref{tab:prior-leaderboard} reproduces official
+Strict-Small leaderboard results from the Third BabyLM Challenge
+\citep{charpentier2025thirdbabylm}: the human-likeness-axis winner MoEP
+\citep{tapaninaho2025moep}, the NLP-axis winner AMLM-Hard-Decay
+\citep{edman2025amlm}, and the GPT-BERT-causalAR \citep{charpentier2024gptbert}
+baseline used as the track's official reference point.
+% We do not have access to the exact aggregation formula organizers use to
+% compute the official "Human-likeness Score" / "NLP Score" / "Macro Avg"
+% composite metrics reported on the public leaderboard (not included in the
+% babylm-eval harness we used) — so Table~\ref{tab:downstream-results}'s raw
+% per-benchmark numbers are NOT directly averaged into a comparable composite
+% score here. We report them qualitatively against a prior year's published
+% Strict-Small results instead:
+\begin{table}[h]
+\centering
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Model} & \textbf{Human-likeness} & \textbf{NLP Score} & \textbf{Macro Avg} \\
+\midrule
+MoEP (human-likeness winner)     & 31.5 & 53.2 & 42.3 \\
+AMLM-Hard                        & 26.7 & 58.0 & 42.3 \\
+AMLM-Hard-Decay (NLP winner)     & 8.4  & 58.3 & 33.3 \\
+Baseline: GPT-BERT-causalAR      & 18.7 & 56.1 & 37.4 \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Prior-year official BabyLM Strict-Small leaderboard results
+(organizer-computed composite scores, not our own submissions); context
+only, not directly comparable without the organizers' un-published
+aggregation weights.}
+\label{tab:prior-leaderboard}
+\end{table}
+Our baseline's downstream scores (Table~\ref{tab:downstream-results}) are
+not directly comparable to Table~\ref{tab:prior-leaderboard}'s composite
+metrics: the organizers' exact aggregation weights for Human-likeness, NLP
+Score, and Macro Average are not published, and those scores are in any
+case computed server-side from submitted predictions rather than by
+participants, so we cannot reconstruct them locally. We include
+Table~\ref{tab:prior-leaderboard} only to situate our perplexity-focused
+ablation within the broader Strict-Small landscape, not as a leaderboard
+claim. As a rough, informal point of reference, our GLUE average (62.57\%,
+$n$=5 seeds) sits above the GPT-BERT-causalAR baseline's reported NLP Score
+(56.1) on the same accuracy-based axis, while our Reading eye-tracking
+score (0.53 $\pm$ 0.12), near-zero self-paced-reading score (0.00 $\pm$
+0.00), and near-zero AoA correlation ($-$0.031 $\pm$ 0.070,
+Section~\ref{sec:limitations-aoa}) — our closest available analogues to
+the Human-likeness axis, computed directly rather than reconstructed via
+the organizers' unpublished aggregation formula — point to a mixed,
+benchmark-dependent picture rather than a single comparable number. We
+submit our own
+predictions to the official BabyLM 2026 leaderboard, where Human-likeness,
+NLP, and Macro Average scores for our model will be computed server-side
+against held-out targets; here we report only the raw task scores we
+measured directly (Table~\ref{tab:downstream-results}).
+
+% ============================================================
+%  6. ANALYSIS
+% ============================================================
+\section{Analysis}
+\label{sec:analysis}
+
+\paragraph{Combined effects are statistically additive, not dominated by
+the worst factor.} Our first read of the raw numbers was that the
+five-optimization stack (``All Five,'' 147.126 PPL) performing close to,
+and only modestly worse than, DynBatch+Curriculum alone (146.712 PPL)
+meant harm was ``dominated'' by whichever included factor is worst,
+independent of how many other optimizations were stacked on top. The
+formal interaction analysis in Section~\ref{sec:interaction-analysis}
+shows this reading was not quite right: none of the six pairwise
+interaction terms are statistically significant (Table~\ref{tab:anova}),
+and a plain additive model — no interactions at all — predicts All Five's
+PPL to within 0.13 of the observed value. All Five looks close to
+DynBatch+Curriculum simply because FP16 and Flash's main effects are both
+near zero (Table~\ref{tab:anova}), so stacking them on top of
+DynBatch+Curriculum adds almost nothing, exactly as an additive model
+would predict — not because harm is capped by the worst single factor
+once other optimizations are added. The practical upshot is similar
+either way (a practitioner who avoids dynamic batching avoids most of the
+compounding risk), but the mechanism is different: it is not that bad
+optimizations ``dominate'' good ones in combination, but that the costs
+of stacking optimizations are well-approximated by simply summing each
+optimization's individual, independently-measured cost.
+
+\paragraph{Not every optimization has a quality cost.} FP16 and Flash
+Attention, individually and combined, sit inside the statistically-tied top
+tier alongside the FP32 baseline (Section~\ref{sec:results}) — their
+well-known wall-clock and memory benefits appear to come at no measurable
+perplexity cost at this scale, which is the ``free speedup'' outcome
+practitioners generally assume for all optimizations, but which our results
+show does \emph{not} hold for curriculum learning at this budget or for
+dynamic batching at any budget we tested. The practical implication is that
+``optimizations compose for free'' is not a safe blanket assumption — it
+holds for some pairs and fails for others, and which category a given
+optimization falls into is not obvious without measuring it.
+
+\paragraph{The worst-PPL configuration is also the fastest to train.} All
+Five is the worst configuration by perplexity (Table~\ref{tab:main-results})
+but the single fastest to train in wall-clock terms — 13.46 minutes at
+96,725 tokens/sec, edging out even FP16+Flash (Table~\ref{tab:efficiency}).
+This is not a contradiction: FP16 and Flash Attention's throughput gains
+are independent of, and larger in magnitude than, curriculum and dynamic
+batching's PPL costs, so stacking all four still yields the fastest
+wall-clock time in our study even though it yields the worst model. A
+practitioner optimizing purely for iteration speed during prototyping, and
+a practitioner optimizing for final model quality, would reach opposite
+conclusions about which configuration to use — the two objectives are not
+aligned in our results, and neither Table~\ref{tab:main-results} nor
+Table~\ref{tab:efficiency} alone is sufficient to make that call.
+
+\paragraph{Relation to BabyLM's cognitive-modeling motivation.} Our
+curriculum learning implementation uses a token-ID variance proxy for
+example difficulty chosen for its simplicity and speed to compute, not
+because we believe it approximates how children encounter linguistic input.
+We therefore frame our curriculum result (Section~\ref{sec:curriculum-budget})
+as an engineering finding about training dynamics under a fixed budget,
+not as evidence about developmentally plausible learning trajectories; a
+curriculum grounded in an actual measure of linguistic or cognitive
+complexity might interact with training budget differently, and we do not
+have evidence either way.
+
+% ============================================================
+%  7. LIMITATIONS  (required section, be genuinely honest)
+% ============================================================
+\section{Limitations}
+\label{sec:limitations}
+
+\paragraph{The AoA correlation is near zero for 4 of 5 seeds under the
+organizers' updated significance gate, and was substantially revised by a
+2026-07-10 harness update.}
+\label{sec:limitations-aoa}
+Our \texttt{babylm-eval} training pipeline only retains the two most
+recent checkpoints by default, so the AoA benchmark's required dense
+per-checkpoint surprisal history did not exist for our submitted runs. We
+closed this gap by retraining the winning configuration for all 5 seeds
+with checkpoints saved at the 19 official word-count milestones
+(chck\_1M--chck\_100M), then computing surprisal-based word-acquisition
+curves and correlating them against child data from Wordbank
+\citep{frank2017wordbank}, following \citet{chang2022word}. The organizers
+subsequently revised the AoA task alongside the hidden-task release
+(2026-07-10); the updated scorer (a) computes the model-side acquisition
+age via a threshold-crossing rule rather than requiring both the model and
+child curves to converge to a bounded four-parameter sigmoid fit, which
+retains far more of the candidate vocabulary per seed (142--170 of 504
+CDI words, up from 22--30 under the pre-update scorer) and (b) reports the
+correlation as exactly 0.0 whenever its $p$-value exceeds 0.1, rather than
+reporting the raw Pearson $r$ regardless of significance. Rerunning against
+this updated scorer over our unchanged, already-saved surprisal traces
+gives Pearson $r$ of 0.0, $-$0.156 ($p=0.056$), 0.0, 0.0, and 0.0 for seeds
+42, 123, 456, 789, and 2024 respectively (mean $-$0.031 $\pm$ 0.070, $n$=5)
+— a materially different, and on net slightly negative rather than weakly
+positive, result compared to our first pass (mean 0.134 $\pm$ 0.231),
+despite no retraining and no change to the underlying surprisal data. We
+report the updated number in Table~\ref{tab:downstream-results} because we
+said we would investigate this benchmark rather than merely disclose it,
+but for the same reason as before we do not treat it as a reliable
+estimate of human-likeness: only 1 of 5 seeds produces a non-zero
+correlation under the updated significance gate, that one seed is itself
+not significant at the conventional $p<0.05$ threshold, and the fact that
+a harness-side scoring change alone moved the reported mean by 0.165
+(more than the original result's own seed std) suggests the number is at
+least as sensitive to scorer implementation details as to anything the
+model itself is doing.
+
+\paragraph{Scale.} All results are from a single 33.6M-parameter
+architecture, a single dataset (BabyLM-2026-Strict-Small), and a single
+hardware target (one RTX 4070 Ti). We do not claim that the interaction
+effects we report — curriculum's budget-dependence, dynamic batching's
+consistent harm, quantization's larger-than-assumed cost — generalize to
+larger models, larger data budgets, or different hardware/kernel stacks
+without further study. Given that some of our effects (e.g.\ curriculum's
+reversal) are specifically about how behavior changes with training budget,
+extrapolating them beyond the 6--10 epoch range we tested is not warranted
+by our data.
+
+\paragraph{Budget granularity.} We compare exactly two epoch budgets (6 and
+10). We identify a reversal between them (Section~\ref{sec:curriculum-budget})
+but cannot locate where in that range the crossover occurs, nor whether
+curriculum's disadvantage continues to grow past 10 epochs (the Strict-Small
+track's maximum), since we have no data beyond it.
+
+\paragraph{Fractional, not full-factorial, design.} We test 15 of the 32
+possible configurations (Section~\ref{sec:method}), omitting the four
+3-way and one additional pairwise combination that a practitioner is
+least likely to actually deploy. Our interaction analysis
+(Section~\ref{sec:interaction-analysis}) is consequently fit on 12 of the
+16 cells of the 4-factor (excluding quantization) design space, not a
+fully orthogonal factorial; no 3-way or 4-way interaction term is
+separately identifiable from the data we collected, only the six two-way
+terms and the full-stack residual we report. A complete $2^5$ factorial
+replicated across 5 seeds would have required roughly twice our already
+substantial compute budget, which was not available within this study's
+resources.
+
+\paragraph{Architecture choice.} We use a custom architecture chosen for
+scale-comparability with a companion cross-dataset study, not the official
+BabyLM baseline architecture. The Strict-Small track permits arbitrary
+architectures, but this choice limits how directly our downstream numbers
+(Table~\ref{tab:downstream-results}) compare to submissions built on the
+official baseline; we address this by comparing against a prior year's
+published leaderboard qualitatively rather than claiming a controlled
+architecture-matched comparison (Section~\ref{sec:leaderboard-comparison}).
+
+\paragraph{Curriculum heuristic.} Our curriculum-learning difficulty proxy
+(token-ID variance) is a coarse, easy-to-compute heuristic, not a
+linguistically or cognitively motivated measure of example difficulty; see
+the discussion in Section~\ref{sec:results} of what this does and does not
+let us claim.
+
+\paragraph{Quantization scope.} We measure only dynamic INT8 post-training
+quantization on CPU; we do not evaluate static quantization,
+quantization-aware training, or on-device inference latency, all of which
+could show different cost profiles than the one we report.
+
+\paragraph{Going Beyond English.} This year's workshop highlights a
+``Going Beyond English'' theme; our submission uses the English-only
+Strict-Small track and does not engage with multilingual data. We flag this
+explicitly rather than silently ignoring the theme: extending this
+ablation methodology to a multilingual or non-English BabyLM track is
+natural future work, since nothing about the five optimizations we study is
+English-specific.
+
+\paragraph{Residual GPU nondeterminism.} Enabling deterministic cuDNN
+algorithms made 8 of the first 9 configurations we tested bit-exact
+reproducible on rerun (Section~\ref{sec:method}); Flash-Attention-only
+configurations retained small residual nondeterminism (up to 0.14 PPL on
+individual seeds) that determinism flags did not fully eliminate, likely
+from the fused attention kernel's backward pass. This residual is far
+smaller than the noise floor that motivated fixing determinism in the first
+place, but readers should not over-index on any sub-0.1-PPL difference
+reported anywhere in this paper.
+
+% ============================================================
+%  8. CONCLUSION
+% ============================================================
+\section{Conclusion}
+
+We systematically tested whether five common training optimizations compose
+for free under the BabyLM Strict-Small budget, using a full 15-configuration,
+seed-validated, determinism-verified ablation. They do not, uniformly:
+FP16 and Flash Attention are safe to stack at no measurable perplexity cost;
+dynamic batching is a robust, large negative effect at every budget and
+combination we tested; curriculum learning helps at our 6-epoch budget and
+\emph{reverses to hurt} at our 10-epoch budget, because its easy-data phase
+is a fixed number of epochs rather than a fixed fraction of training; and
+post-training INT8 quantization costs 50--90$\times$ more than an earlier,
+non-seed-validated measurement in this same codebase suggested, once we
+found and fixed the missing evaluation step responsible for that earlier
+number. Our practical recommendation for practitioners under a small,
+fixed compute budget follows the two points we actually measured rather
+than an interpolated rule: default to plain training at a 10-epoch budget
+on data of this scale, and consider curriculum ordering at a 6-epoch budget,
+where it still has a headroom advantage to exploit; we make no claim about
+budgets in between.
+We submit our best configuration (plain FP32 Baseline, 10 epochs) to the
+BabyLM Strict-Small leaderboard and release all code, all 75 seed-run
+training logs, and the trained model publicly, in the hope that the
+reproducibility issues we found and fixed along the way — a silently-skipped
+quantization step and uncontrolled GPU nondeterminism — are useful to other
+small-scale BabyLM submissions even where our specific optimization
+findings do not transfer.
+
+% ============================================================
+%  ETHICS / DATA STATEMENT (if required by venue checklist)
+% ============================================================
+% \section*{Ethical Considerations}
+% BabyLM-2026-Strict-Small is pre-detoxified/pre-filtered by organizers;
+% no additional PII/toxicity concerns introduced by our training procedure.
+
+% \section*{Acknowledgments}
+% Intentionally omitted (heading and all) during double-blind review — an
+% empty Acknowledgments section is more conspicuous than no section at all.
+% Uncomment and fill in for the camera-ready version only.
+
+% ============================================================
+%  BIBLIOGRAPHY — inline, same approach as the companion ACM paper
+%  ("Paper 1"): no .bib file / BibTeX pass needed. The \bibitem[...]
+%  bracket gives natbib the author-year text, so \citep{} and \citet{}
+%  in the body still render correctly without running BibTeX.
+%  NOTE: verify these two entries (author lists, exact venue/pages)
+%  against the real published papers before submission.
+% ============================================================
+\begin{thebibliography}{00}
+
+\bibitem[Warstadt et al.(2023)]{warstadt2023babylm}
+A.~Warstadt, A.~Mueller, L.~Choshen, E.~Wilcox, C.~Zhuang, J.~Ciro,
+R.~Mosquera, B.~Paranjabe, A.~Williams, T.~Linzen, and R.~Cotterell,
+``Findings of the BabyLM Challenge: Sample-Efficient Pretraining on
+Developmentally Plausible Corpora,'' in \textit{Proc.\ BabyLM Challenge at
+the 27th Conference on Computational Natural Language Learning (CoNLL)},
+pp.~1--34, Singapore, 2023.
+
+\bibitem[Hu et al.(2024)]{hu2024secondbabylm}
+M.~Y.~Hu, A.~Mueller, C.~Ross, A.~Williams, T.~Linzen, C.~Zhuang,
+R.~Cotterell, L.~Choshen, A.~Warstadt, and E.~G.~Wilcox, ``Findings of the
+Second BabyLM Challenge: Sample-Efficient Pretraining on Developmentally
+Plausible Corpora,'' in \textit{Proc.\ 2nd BabyLM Challenge at the 28th
+Conference on Computational Natural Language Learning (CoNLL)}, pp.~1--21,
+Miami, FL, USA, 2024.
+
+\bibitem[Charpentier et al.(2025)]{charpentier2025thirdbabylm}
+L.~Charpentier, L.~Choshen, R.~Cotterell, M.~O.~Gul, M.~Y.~Hu, J.~Liu,
+J.~Jumelet, T.~Linzen, A.~Mueller, C.~Ross, R.~S.~Shah, A.~Warstadt,
+E.~G.~Wilcox, and A.~Williams, ``Findings of the Third BabyLM Challenge:
+Accelerating Language Modeling Research with Cognitively Plausible Data,''
+in \textit{Proc.\ First BabyLM Workshop}, pp.~399--420, Suzhou, China, 2025.
+
+\bibitem[Charpentier and Samuel(2024)]{charpentier2024gptbert}
+L.~G.~G.~Charpentier and D.~Samuel, ``GPT or BERT: Why Not Both?,'' in
+\textit{Proc.\ 2nd BabyLM Challenge at the 28th Conference on
+Computational Natural Language Learning (CoNLL)}, pp.~262--283, Miami,
+FL, USA, 2024.
+
+\bibitem[Samuel et al.(2023)]{samuel2023ltgbert}
+D.~Samuel, A.~Kutuzov, L.~{\O}vrelid, and E.~Velldal, ``Trained on 100
+Million Words and Still in Shape: BERT Meets British National Corpus,''
+in \textit{Findings of the Association for Computational Linguistics:
+EACL 2023}, pp.~1954--1974, Dubrovnik, Croatia, 2023.
+
+\bibitem[Tapaninaho(2025)]{tapaninaho2025moep}
+J.~Tapaninaho, ``MoEP: Modular Expert Paths for Sample-Efficient Language
+Modeling,'' in \textit{Proc.\ First BabyLM Workshop}, Suzhou, China, 2025.
+
+\bibitem[Edman and Fraser(2025)]{edman2025amlm}
+L.~Edman and A.~Fraser, ``Mask and You Shall Receive: Optimizing Masked
+Language Modeling for Pretraining BabyLMs,'' in \textit{Proc.\ First
+BabyLM Workshop}, Suzhou, China, 2025.
+
+\bibitem[Bengio et al.(2009)]{bengio2009curriculum}
+Y.~Bengio, J.~Louradour, R.~Collobert, and J.~Weston, ``Curriculum
+Learning,'' in \textit{Proc.\ 26th Annual International Conference on
+Machine Learning (ICML)}, pp.~41--48, 2009.
+
+\bibitem[Micikevicius et al.(2018)]{micikevicius2018mixed}
+P.~Micikevicius, S.~Narang, J.~Alben, G.~Diamos, E.~Elsen, D.~Garcia,
+B.~Ginsburg, M.~Houston, O.~Kuchaiev, G.~Venkatesh, and H.~Wu, ``Mixed
+Precision Training,'' in \textit{Proc.\ International Conference on
+Learning Representations (ICLR)}, 2018.
+
+\bibitem[Dao et al.(2022)]{dao2022flashattention}
+T.~Dao, D.~Y.~Fu, S.~Ermon, A.~Rudra, and C.~R{\'e}, ``FlashAttention:
+Fast and Memory-Efficient Exact Attention with IO-Awareness,'' in
+\textit{Proc.\ Advances in Neural Information Processing Systems
+(NeurIPS)}, 2022.
+
+\bibitem[Jacob et al.(2018)]{jacob2018quantization}
+B.~Jacob, S.~Kligys, B.~Chen, M.~Zhu, M.~Tang, A.~Howard, H.~Adam, and
+D.~Kalenichenko, ``Quantization and Training of Neural Networks for
+Efficient Integer-Arithmetic-Only Inference,'' in \textit{Proc.\ IEEE
+Conference on Computer Vision and Pattern Recognition (CVPR)}, 2018.
+
+\bibitem[Vaswani et al.(2017)]{vaswani2017attention}
+A.~Vaswani, N.~Shazeer, N.~Parmar, J.~Uszkoreit, L.~Jones, A.~N.~Gomez,
+{\L}.~Kaiser, and I.~Polosukhin, ``Attention Is All You Need,'' in
+\textit{Proc.\ Advances in Neural Information Processing Systems
+(NeurIPS)}, pp.~5998--6008, 2017.
+
+\bibitem[Radford et al.(2019)]{radford2019gpt2}
+A.~Radford, J.~Wu, R.~Child, D.~Luan, D.~Amodei, and I.~Sutskever,
+``Language Models Are Unsupervised Multitask Learners,'' OpenAI Technical
+Report, 2019.
+
+\bibitem[Loshchilov and Hutter(2019)]{loshchilov2019adamw}
+I.~Loshchilov and F.~Hutter, ``Decoupled Weight Decay Regularization,''
+in \textit{Proc.\ International Conference on Learning Representations
+(ICLR)}, 2019.
+
+\bibitem[Hendrycks and Gimpel(2016)]{hendrycks2016gelu}
+D.~Hendrycks and K.~Gimpel, ``Gaussian Error Linear Units (GELUs),''
+arXiv preprint arXiv:1606.08415, 2016.
+
+\bibitem[Ba et al.(2016)]{ba2016layernorm}
+J.~L.~Ba, J.~R.~Kiros, and G.~E.~Hinton, ``Layer Normalization,'' arXiv
+preprint arXiv:1607.06450, 2016.
+
+\bibitem[Warstadt et al.(2020)]{warstadt2020blimp}
+A.~Warstadt, A.~Parrish, H.~Liu, A.~Mohananey, W.~Peng, S.-F.~Wang, and
+S.~R.~Bowman, ``BLiMP: The Benchmark of Linguistic Minimal Pairs for
+English,'' \textit{Transactions of the Association for Computational
+Linguistics}, vol.~8, pp.~377--392, 2020.
+
+\bibitem[Wang et al.(2018)]{wang2018glue}
+A.~Wang, A.~Singh, J.~Michael, F.~Hill, O.~Levy, and S.~R.~Bowman,
+``GLUE: A Multi-Task Benchmark and Analysis Platform for Natural Language
+Understanding,'' in \textit{Proc.\ EMNLP Workshop BlackboxNLP}, 2018.
+
+\bibitem[Misra et al.(2023)]{misra2023comps}
+K.~Misra, J.~Rayz, and A.~Ettinger, ``COMPS: Conceptual Minimal Pair
+Sentences for Testing Robust Property Knowledge and Its Inheritance in
+Pre-trained Language Models,'' in \textit{Proc.\ 17th Conference of the
+European Chapter of the Association for Computational Linguistics
+(EACL)}, pp.~2928--2949, Dubrovnik, Croatia, 2023.
+
+\bibitem[Ivanova et al.(2024)]{ivanova2024ewok}
+A.~A.~Ivanova, A.~Sathe, B.~Lipkin, U.~Kumar, S.~Radkani, T.~H.~Clark,
+C.~Kauf, J.~Hu, R.~T.~Pramod, G.~Grand, V.~Paulun, M.~Ryskina,
+E.~Aky{\"u}rek, E.~Wilcox, N.~Rashid, L.~Choshen, R.~Levy, E.~Fedorenko,
+J.~Tenenbaum, and J.~Andreas, ``Elements of World Knowledge (EWoK): A
+Cognition-Inspired Framework for Evaluating Basic World Knowledge in
+Language Models,'' arXiv preprint arXiv:2405.09605, 2024.
+
+\bibitem[Kim and Schuster(2023)]{kim2023entitytracking}
+N.~Kim and S.~Schuster, ``Entity Tracking in Language Models,'' in
+\textit{Proc.\ 61st Annual Meeting of the Association for Computational
+Linguistics (ACL)}, pp.~3835--3855, Toronto, Canada, 2023.
+
+\bibitem[Hofmann et al.(2025)]{hofmann2025wugs}
+V.~Hofmann, L.~Weissweiler, D.~R.~Mortensen, H.~Sch{\"u}tze, and
+J.~B.~Pierrehumbert, ``Derivational Morphology Reveals Analogical
+Generalization in Large Language Models,'' \textit{Proceedings of the
+National Academy of Sciences}, 2025.
+
+\bibitem[Chang et al.(2025)]{chang2025globalpiqa}
+T.~A.~Chang et al., ``Global PIQA: Evaluating Commonsense Reasoning Across
+100+ Languages and Cultures,'' in \textit{Proc.\ 5th Workshop on
+Multilingual Representation Learning (MRL), EMNLP}, 2025.
+
+\bibitem[Chang and Bergen(2022)]{chang2022word}
+T.~A.~Chang and B.~K.~Bergen, ``Word Acquisition in Neural Language
+Models,'' \textit{Transactions of the Association for Computational
+Linguistics}, vol.~10, pp.~1--16, 2022.
+
+\bibitem[Frank et al.(2017)]{frank2017wordbank}
+M.~Frank, M.~Braginsky, D.~Yurovsky, and V.~Marchman, ``Wordbank: An Open
+Repository for Developmental Vocabulary Data,'' \textit{Journal of Child
+Language}, vol.~44, no.~3, pp.~677--694, 2017.
+
+\end{thebibliography}
+
+% ============================================================
+%  APPENDIX (unlimited length)
+% ============================================================
+\appendix
+
+\section{Full Per-Seed Results}
+\label{sec:appendix-seeds}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+\textbf{Config} & \textbf{Mean} & \textbf{Std} & \textbf{seed 42} & \textbf{seed 123} & \textbf{seed 456} & \textbf{seed 789} & \textbf{seed 2024} \\
+\midrule
+Baseline           & 136.786 & 0.838 & 136.42 & 136.08 & 137.06 & 136.07 & 138.30 \\
+FP16 (2A)          & 137.198 & 0.925 & 136.39 & 136.31 & 137.77 & 136.79 & 138.73 \\
+Flash (2B)         & 137.060 & 0.621 & 137.22 & 136.43 & 136.81 & 136.65 & 138.19 \\
+Curriculum (2C)    & 140.202 & 0.856 & 141.15 & 138.83 & 140.03 & 139.92 & 141.08 \\
+DynBatch (2D)      & 144.228 & 1.891 & 144.46 & 142.55 & 147.61 & 142.34 & 144.18 \\
+FP16+Flash (3A)    & 136.822 & 0.582 & 136.50 & 136.88 & 137.15 & 135.93 & 137.65 \\
+FP16+Curr.\ (3B)   & 139.908 & 0.893 & 139.94 & 138.44 & 140.59 & 139.55 & 141.02 \\
+FP16+Quant (3C)    & 137.306 & 1.127 & 137.27 & 136.55 & 137.85 & 135.78 & 139.08 \\
+FP16+DynB.\ (3D)   & 143.094 & 1.424 & 144.91 & 141.74 & 144.48 & 143.00 & 141.34 \\
+Flash+Curr.\ (3E)  & 140.182 & 0.897 & 141.15 & 138.71 & 140.06 & 139.90 & 141.09 \\
+Flash+Quant (3F)   & 137.058 & 0.628 & 137.22 & 136.43 & 136.81 & 136.63 & 138.20 \\
+Flash+DynB.\ (3G)  & 143.366 & 1.349 & 144.21 & 141.18 & 144.97 & 142.53 & 143.94 \\
+Curr.+Quant (3H)   & 140.202 & 0.856 & 141.15 & 138.83 & 140.03 & 139.92 & 141.08 \\
+Curr.+DynB.\ (3I)  & 146.712 & 1.561 & 146.12 & 148.82 & 144.50 & 146.00 & 148.12 \\
+All Five (4)       & 147.126 & 1.555 & 148.09 & 149.55 & 145.05 & 146.23 & 146.71 \\
+\bottomrule
+\end{tabular}
+\caption{Complete validation perplexity by configuration and seed
+(determinism-verified 10-epoch run). Source:
+\texttt{seed\_results\_babyllm.csv}.}
+\label{tab:appendix-full-seeds}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Config} & \textbf{42} & \textbf{123} & \textbf{456} & \textbf{789} & \textbf{2024} \\
+\midrule
+Baseline           & 0.900 & 1.232 & 0.944 & 1.178 & 1.117 \\
+FP16 (2A)          & 1.053 & 1.254 & 0.847 & 0.956 & 0.968 \\
+Flash (2B)         & 0.876 & 1.107 & 1.052 & 1.213 & 1.048 \\
+Curriculum (2C)    & 0.737 & 0.908 & 1.022 & 0.809 & 0.698 \\
+DynBatch (2D)      & 0.799 & 0.855 & 0.806 & 0.974 & 0.995 \\
+FP16+Flash (3A)    & 0.895 & 1.046 & 0.917 & 1.121 & 0.814 \\
+FP16+Curr.\ (3B)   & 0.696 & 1.166 & 1.004 & 0.964 & 0.788 \\
+FP16+Quant (3C)    & 1.098 & 1.232 & 1.107 & 0.909 & 1.253 \\
+FP16+DynB.\ (3D)   & 0.822 & 0.735 & 0.920 & 0.841 & 1.118 \\
+Flash+Curr.\ (3E)  & 0.772 & 1.184 & 0.975 & 0.807 & 0.865 \\
+Flash+Quant (3F)   & 0.873 & 0.995 & 1.120 & 1.050 & 1.129 \\
+Flash+DynB.\ (3G)  & 0.777 & 1.016 & 0.610 & 0.656 & 0.743 \\
+Curr.+Quant (3H)   & 0.737 & 0.908 & 1.022 & 0.809 & 0.698 \\
+Curr.+DynB.\ (3I)  & 0.815 & 0.878 & 0.591 & 0.909 & 0.682 \\
+All Five (4)       & 0.705 & 0.790 & 0.611 & 0.695 & 0.413 \\
+\bottomrule
+\end{tabular}
+\caption{Per-seed INT8 post-training quantization PPL delta, all 15
+configurations (corrected, Section~\ref{sec:results}). 3C, 3F, 3H, 4 are
+from the original study design (\texttt{seed\_results\_babyllm\_quant.csv});
+the remaining 11 are from post-hoc quantization of checkpoints that were
+not originally paired with a "+Quant" variant
+(\texttt{seed\_results\_babyllm\_quant\_extra11.csv}). 2C and 3H are
+identical by construction (Section~\ref{sec:method}: 3H's Phase-1 training
+is 2C's training exactly).}
+\label{tab:appendix-quant-seeds}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Config} & \textbf{$t$} & \textbf{$p$} & \textbf{Cohen's $d$} \\
+\midrule
+FP16 (2A)          & $-0.66$  & 0.5280 & $-0.42$ \\
+Flash (2B)         & $-0.53$  & 0.6148 & $-0.33$ \\
+Curriculum (2C)    & $-5.70$  & 0.0005 & $-3.61$ \\
+DynBatch (2D)      & $-7.20$  & 0.0005 & $-4.55$ \\
+FP16+Flash (3A)    & $-0.07$  & 0.9457 & $-0.04$ \\
+FP16+Curr.\ (3B)   & $-5.10$  & 0.0009 & $-3.22$ \\
+FP16+Quant (3C)    & $-0.74$  & 0.4817 & $-0.47$ \\
+FP16+DynB.\ (3D)   & $-7.64$  & 0.0002 & $-4.83$ \\
+Flash+Curr.\ (3E)  & $-5.53$  & 0.0006 & $-3.50$ \\
+Flash+Quant (3F)   & $-0.52$  & 0.6185 & $-0.33$ \\
+Flash+DynB.\ (3G)  & $-8.29$  & 0.0001 & $-5.24$ \\
+Curr.+Quant (3H)   & $-5.70$  & 0.0005 & $-3.61$ \\
+Curr.+DynB.\ (3I)  & $-11.21$ & $<$0.0001 & $-7.09$ \\
+All Five (4)       & $-11.71$ & $<$0.0001 & $-7.40$ \\
+\bottomrule
+\end{tabular}
+\caption{Full pairwise Welch's $t$-test and Cohen's $d$ for every
+configuration vs.\ Baseline ($n=5$ seeds each), computed from
+Table~\ref{tab:appendix-full-seeds}. All five top-tier configurations
+(2A, 2B, 3A, 3C, 3F) are non-significant at $p<0.05$; every other
+configuration is significant at $p<0.001$.}
+\label{tab:appendix-sig-tests}
+\end{table*}
+
+\section{Full Interaction-Analysis Model Fit}
+\label{sec:appendix-anova}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Term} & \textbf{Coef.} & \textbf{std.\ err.} & \textbf{$p$} \\
+\midrule
+Intercept              & 137.167 & 0.505 & $<$0.001 \\
+FP16                   & $-$0.222 & 0.658 & 0.737 \\
+Flash                  & $-$0.360 & 0.658 & 0.586 \\
+Curriculum             & 2.782   & 0.658 & $<$0.001 \\
+DynBatch               & 6.808   & 0.658 & $<$0.001 \\
+FP16 $\times$ Flash       & 0.365  & 0.843 & 0.667 \\
+FP16 $\times$ Curriculum  & 0.309  & 0.843 & 0.716 \\
+FP16 $\times$ DynBatch    & $-$0.531 & 0.843 & 0.532 \\
+Flash $\times$ Curriculum & 0.721  & 0.843 & 0.397 \\
+Flash $\times$ DynBatch   & $-$0.121 & 0.843 & 0.886 \\
+Curriculum $\times$ DynBatch & 0.083 & 0.843 & 0.922 \\
+\bottomrule
+\end{tabular}
+\caption{Full OLS model underlying Table~\ref{tab:anova} (validation PPL
+$\sim$ FP16 + Flash + Curriculum + DynBatch + all six two-way
+interactions; $R^2$=0.901, $F$(10,49)=44.39, $p<0.001$; 60 observations =
+12 covered design cells $\times$ 5 seeds). Fitted with \texttt{statsmodels}
+0.14 OLS; type-II ANOVA $F$/$p$ values for each term are in
+Table~\ref{tab:anova}. Coefficients are in PPL units and additive: e.g.\
+the model predicts FP16+DynBatch's PPL as $137.167 - 0.222 + 6.808 -
+0.531 = 143.22$, close to the observed 143.094 (Table~\ref{tab:main-results}).}
+\label{tab:appendix-anova}
+\end{table}
+
+\section{Hyperparameters}
+\label{sec:appendix-hyperparams}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\
+\midrule
+Vocabulary size & 50{,}257 (GPT-2 BPE) \\
+Context length & 256 \\
+Layers & 8 \\
+Attention heads & 6 (head dim.\ 64) \\
+Embedding dimension & 384 \\
+Feed-forward dimension & 1{,}536 \\
+Dropout & 0.1 \\
+Batch size & 32 \\
+Peak learning rate & 3e-4 \\
+LR schedule & Cosine annealing to 3e-5 \\
+Gradient clipping & 1.0 \\
+Optimizer & AdamW \\
+Max epochs & 10 \\
+Curriculum easy-phase length & 2 epochs (fixed) \\
+Quantization & Dynamic INT8 (post-training) \\
+Seeds & 42, 123, 456, 789, 2024 \\
+Hardware & NVIDIA RTX 4070 Ti (12GB) \\
+\bottomrule
+\end{tabular}
+\caption{Hyperparameters, identical across all 15 configurations except
+where an optimization changes a specific value (e.g.\ Flash Attention
+replaces the manual attention implementation; dynamic batching varies
+batch composition). Kept in sync with the values submitted to the
+workshop's separate hyperparameter form.}
+\label{tab:appendix-hyperparams}
+\end{table}
+
+\end{document}

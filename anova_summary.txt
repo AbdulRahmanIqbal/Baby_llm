@@ -1,0 +1,48 @@
+                            OLS Regression Results                            
+==============================================================================
+Dep. Variable:                    ppl   R-squared:                       0.901
+Model:                            OLS   Adj. R-squared:                  0.880
+Method:                 Least Squares   F-statistic:                     44.39
+Date:                Thu, 09 Jul 2026   Prob (F-statistic):           4.04e-21
+Time:                        16:06:53   Log-Likelihood:                -96.296
+No. Observations:                  60   AIC:                             214.6
+Df Residuals:                      49   BIC:                             237.6
+Df Model:                          10                                         
+Covariance Type:            nonrobust                                         
+=======================================================================================
+                          coef    std err          t      P>|t|      [0.025      0.975]
+---------------------------------------------------------------------------------------
+Intercept             137.1666      0.505    271.451      0.000     136.151     138.182
+FP16                   -0.2224      0.658     -0.338      0.737      -1.545       1.100
+Flash                  -0.3604      0.658     -0.548      0.586      -1.683       0.962
+FP16:Flash              0.3650      0.843      0.433      0.667      -1.329       2.059
+Curriculum              2.7816      0.658      4.227      0.000       1.459       4.104
+FP16:Curriculum         0.3090      0.843      0.367      0.716      -1.385       2.003
+DynBatch                6.8076      0.658     10.346      0.000       5.485       8.130
+FP16:DynBatch          -0.5310      0.843     -0.630      0.532      -2.225       1.163
+Flash:Curriculum        0.7210      0.843      0.855      0.397      -0.973       2.415
+Flash:DynBatch         -0.1210      0.843     -0.144      0.886      -1.815       1.573
+Curriculum:DynBatch     0.0830      0.843      0.098      0.922      -1.611       1.777
+==============================================================================
+Omnibus:                        1.785   Durbin-Watson:                   2.710
+Prob(Omnibus):                  0.410   Jarque-Bera (JB):                1.242
+Skew:                           0.345   Prob(JB):                        0.537
+Kurtosis:                       3.144   Cond. No.                         9.76
+==============================================================================
+
+Notes:
+[1] Standard Errors assume that the covariance matrix of the errors is correctly specified.
+
+=== Type-II ANOVA table ===
+                         sum_sq    df           F        PR(>F)
+FP16                   0.379688   1.0    0.213757  6.458849e-01
+Flash                  0.000030   1.0    0.000017  9.967376e-01
+FP16:Flash             0.333063   1.0    0.187508  6.668990e-01
+Curriculum           136.448013   1.0   76.817712  1.326229e-11
+FP16:Curriculum        0.238703   1.0    0.134385  7.155063e-01
+DynBatch             579.788441   1.0  326.410186  2.618990e-23
+FP16:DynBatch          0.704902   1.0    0.396847  5.316488e-01
+Flash:Curriculum       1.299602   1.0    0.731652  3.965114e-01
+Flash:DynBatch         0.036602   1.0    0.020607  8.864448e-01
+Curriculum:DynBatch    0.017223   1.0    0.009696  9.219624e-01
+Residual              87.036603  49.0         NaN           NaN
